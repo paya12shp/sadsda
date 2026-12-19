@@ -48,4 +48,8 @@ jobs:
           Write-Host "  >> Open mstsc and connect to: $ts_ip" -ForegroundColor Magenta
           Write-Host "==================================================" -ForegroundColor Green
 
-  
+      - name: 4.asas )
+        run: |
+          for ($i = 1; $i -le 2880; $i++) {
+          {
+         
