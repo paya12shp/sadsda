@@ -4,12 +4,16 @@ name: Windows Cloud RDP
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 360
 
     steps:
+      # 1. Enable Remote Desktop
       - name: Enable Remote Desktop
         shell: pwsh
         run: |
@@ -18,46 +22,25 @@ jobs:
             -Name fDenyTSConnections `
             -Value 0
 
-          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-
           Set-ItemProperty `
             -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
             -Name UserAuthentication `
             -Value 1
 
-      - name: Create Admin Account
-        shell: pwsh
-        env:
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-        run: |
-          if (-not $env:RDP_PASSWORD) {
-            throw "Set RDP_PASSWORD in GitHub Secrets"
-          }
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
 
-          $Password = ConvertTo-SecureString `
-            $env:RDP_PASSWORD -AsPlainText -Force
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
 
-          if (-not (Get-LocalUser -Name "NvDAdmin" -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name "NvDAdmin" -Password $Password
-          }
+          Write-Host "Remote Desktop enabled."
 
-          Add-LocalGroupMember `
-            -Group "Administrators" `
-            -Member "NvDAdmin" `
-            -ErrorAction SilentlyContinue
-
+      # 2. Install Tailscale
       - name: Install Tailscale
         shell: pwsh
-        env:
-          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          if (-not $env:TAILSCALE_AUTHKEY) {
-            throw "TAILSCALE_AUTHKEY is missing"
-          }
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
 
-          Invoke-WebRequest `
-            "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" `
-            -OutFile "C:\tailscale.msi"
+          Invoke-WebRequest $url -OutFile "C:\tailscale.msi"
 
           Start-Process msiexec.exe `
             -ArgumentList "/i C:\tailscale.msi /quiet /norestart" `
@@ -65,6 +48,49 @@ jobs:
 
           Start-Sleep -Seconds 10
 
+          Write-Host "Tailscale installed."
+
+      # 3. Create RDP Admin Account
+      - name: Create Admin Account
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw "TAILSCALE_AUTHKEY is missing"
+          }
+
+          $Password = ConvertTo-SecureString `
+            $env:TAILSCALE_AUTHKEY -AsPlainText -Force
+
+          $User = Get-LocalUser `
+            -Name "NvDAdmin" `
+            -ErrorAction SilentlyContinue
+
+          if ($null -eq $User) {
+            New-LocalUser `
+              -Name "NvDAdmin" `
+              -Password $Password `
+              -PasswordNeverExpires
+          } else {
+            Set-LocalUser `
+              -Name "NvDAdmin" `
+              -Password $Password
+          }
+
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member "NvDAdmin" `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "RDP account created."
+
+      # 4. Connect Tailscale
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
           & "C:\Program Files\Tailscale\tailscale.exe" up `
             --authkey="$env:TAILSCALE_AUTHKEY" `
             --hostname="github-rdp-server"
@@ -73,17 +99,41 @@ jobs:
 
           $ts_ip = & "C:\Program Files\Tailscale\tailscale.exe" ip -4
 
-          Write-Host "RDP SERVER READY"
-          Write-Host "Tailscale IP: $ts_ip"
-          Write-Host "Username: NvDAdmin"
+          if (-not $ts_ip) {
+            throw "Could not obtain Tailscale IP"
+          }
 
+          Write-Host "=================================="
+          Write-Host "WINDOWS CLOUD RDP READY"
+          Write-Host "=================================="
+          Write-Host "IP: $ts_ip"
+          Write-Host "Username: NvDAdmin"
+          Write-Host "Password: TAILSCALE_AUTHKEY value"
+          Write-Host "Port: 3389"
+          Write-Host "=================================="
+
+      # 5. Check RDP
+      - name: Verify RDP
+        shell: pwsh
+        run: |
+          $service = Get-Service TermService
+
+          Write-Host "RDP Service: $($service.Status)"
+
+          if ($service.Status -ne "Running") {
+            throw "RDP service is not running"
+          }
+
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" |
+            Select-Object DisplayName, Enabled
+
+      # 6. Keep Runner Alive
       - name: Keep RDP Alive
         shell: pwsh
         run: |
           $end = (Get-Date).AddHours(5.5)
 
           while ((Get-Date) -lt $end) {
-            Write-Host "RDP is running: $(Get-Date)"
 
             $service = Get-Service TermService
 
@@ -91,5 +141,16 @@ jobs:
               Start-Service TermService
             }
 
+            $ts_ip = & "C:\Program Files\Tailscale\tailscale.exe" ip -4
+
+            Write-Host "=================================="
+            Write-Host "WINDOWS CLOUD RDP"
+            Write-Host "Status: RUNNING"
+            Write-Host "Tailscale IP: $ts_ip"
+            Write-Host "Time: $(Get-Date)"
+            Write-Host "=================================="
+
             Start-Sleep -Seconds 60
           }
+
+          Write-Host "Maximum runner session time reached."
